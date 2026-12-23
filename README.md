@@ -323,6 +323,13 @@ type User struct {
 // error field: "address.street"
 ```
 
+### Embedded structs
+
+Fields of embedded structs are promoted to the outer object, with the same rules as `encoding/json` (an embedded struct with a JSON name is a regular nested object). In error paths they appear without the embedded type's name.
+
+- Of the embedded struct's own metadata only `dependentRequired` is inherited; constraints on the embedded field itself have no effect.
+- Required fields of a nil embedded pointer are reported as missing.
+
 | `anyOf=S1;S2` | Value must match at least one sub-schema | `schema:"anyOf=minLength=5;pattern=^[0-9]+$"` |
 | `oneOf=S1;S2` | Value must match exactly one sub-schema | `schema:"oneOf=minLength=5;pattern=^[0-9]+$"` |
 | `allOf=S1;S2` | Value must match all sub-schemas | `schema:"allOf=minLength=2;pattern=^[A-Z]+$"` |
@@ -394,10 +401,10 @@ type Product struct {
 - **Optional string fields** (`required` absent) skip `pattern`, `format`, `enum`, and `const` checks when the value is `""`. Set `required` to enforce presence first.
 - **Optional numeric fields** likewise skip `enum` when the value is `0`; the other numeric constraints always apply.
 - **Invalid tags are errors**: unknown keys, invalid patterns and defaults that do not fit the field type are reported by `Validate`, `ParseJSON` and `ToJSONSchema` as a plain `error` (not `ValidationErrors`), since they are programming mistakes.
-- **Commas always separate constraints**, even inside `pattern` and `description` values, which are cut at the first comma.
+- **Commas inside text values** (`pattern`, `description`, `enum`, …) are kept, as in `pattern=^[a-z]{2,4}$,required`, unless what follows is a tag key. Escape the comma to keep it in that case too: `schema:"description=optional\\,required"`.
 - **`ParseJSON` rejects trailing data** after the top-level JSON value.
 - **`json:"-"` fields** are completely skipped, even if they carry `schema` tags.
-- **Unexported fields** are always skipped.
+- **Unexported fields** are always skipped, except that exported fields of unexported embedded structs are promoted, as in `encoding/json`.
 - **`json:",omitempty"`** — the JSON name is parsed correctly (`name,omitempty` → key `name`).
 - **Consistent Errors**: `ParseJSON` and `ValidateJSON` convert standard library JSON errors (like `UnmarshalTypeError` or `SyntaxError`) into `ValidationErrors` so you can handle them uniformly.
 - **`multipleOf` compares decimal representations exactly**, so `0.3` is a multiple of `0.1`; computed floats such as `0.1+0.2` are accepted within a small tolerance.

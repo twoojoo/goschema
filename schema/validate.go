@@ -88,9 +88,9 @@ func validateObject(v reflect.Value, schema *ObjectSchema, path string) Validati
 	if schema.DependentRequired != nil {
 		for _, sourceField := range sortedKeys(schema.DependentRequired) {
 			dependents := schema.DependentRequired[sourceField]
-			if isPresent(v, schema, sourceField) {
+			if isPresent(v, sourceField) {
 				for _, dep := range dependents {
-					if !isPresent(v, schema, dep) {
+					if !isPresent(v, dep) {
 						errs = append(errs, ValidationError{
 							Field:   path,
 							Message: fmt.Sprintf("field %q is required because %q is present", dep, sourceField),
@@ -102,25 +102,21 @@ func validateObject(v reflect.Value, schema *ObjectSchema, path string) Validati
 		}
 	}
 
-	t := v.Type()
-	for i := range t.NumField() {
-		f := t.Field(i)
-		if !f.IsExported() {
-			continue
-		}
-
-		jsonName, skip := jsonFieldName(f)
-		if skip {
-			continue
-		}
-
-		fs, ok := schema.Fields[jsonName]
+	for _, f := range layoutOf(v.Type()).fields {
+		fs, ok := schema.Fields[f.jsonName]
 		if !ok {
 			continue
 		}
 
-		fv := v.Field(i)
-		fp := fieldPath(path, jsonName)
+		fp := fieldPath(path, f.jsonName)
+		fv, present := f.valueIn(v)
+		if !present {
+			// The field belongs to a nil embedded pointer.
+			if fs.Required && !fs.Nullable {
+				errs = append(errs, ValidationError{Field: fp, Message: "field is required"})
+			}
+			continue
+		}
 		errs = append(errs, validateField(fv, fs, fp)...)
 	}
 
@@ -128,13 +124,11 @@ func validateObject(v reflect.Value, schema *ObjectSchema, path string) Validati
 }
 
 // isPresent checks if a field is "present" (non-zero or non-nil pointer) in a struct.
-func isPresent(v reflect.Value, schema *ObjectSchema, jsonName string) bool {
-	t := v.Type()
-	for i := range t.NumField() {
-		f := t.Field(i)
-		if name, skip := jsonFieldName(f); !skip && name == jsonName {
-			fv := v.Field(i)
-			return !fv.IsZero()
+func isPresent(v reflect.Value, jsonName string) bool {
+	for _, f := range layoutOf(v.Type()).fields {
+		if f.jsonName == jsonName {
+			fv, ok := f.valueIn(v)
+			return ok && !fv.IsZero()
 		}
 	}
 	return false
@@ -826,26 +820,13 @@ func applyObjectDefaults(v reflect.Value, obj *ObjectSchema) {
 		return
 	}
 
-	t := v.Type()
-	for i := range t.NumField() {
-		f := t.Field(i)
-		if !f.IsExported() {
-			continue
-		}
-		jsonName, skip := jsonFieldName(f)
-		if skip {
-			continue
-		}
-		fs, ok := obj.Fields[jsonName]
+	for _, f := range layoutOf(v.Type()).fields {
+		fs, ok := obj.Fields[f.jsonName]
 		if !ok {
 			continue
 		}
-
-		fv := v.Field(i)
-		if !fv.CanSet() {
-			continue
+		if fv, present := f.valueIn(v); present && fv.CanSet() {
+			applyFieldDefaults(fv, fs)
 		}
-
-		applyFieldDefaults(fv, fs)
 	}
 }
