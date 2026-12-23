@@ -258,7 +258,7 @@ Name string `json:"name" schema:"minLength=2,maxLength=50,required"`
 | `ipv4` | Dotted-quad IPv4 address |
 | `ipv6` | Hexadecimal IPv6 address |
 
-### Numeric fields (`int`, `int8` … `int64`, `float32`, `float64`)
+### Numeric fields (`int` … `int64`, `uint` … `uint64`, `float32`, `float64`)
 
 | Tag | Description |
 |---|---|
@@ -268,6 +268,7 @@ Name string `json:"name" schema:"minLength=2,maxLength=50,required"`
 | `exclusiveMaximum=N` | Value must be `< N` |
 | `multipleOf=N` | Value must be a multiple of N (float-precision-safe) |
 | `const=VALUE` | Must equal this exact value |
+| `enum=1\|2\|3` | Must be one of the listed numbers |
 | `default=VALUE` | Zero-value filled by `Parse[T]` |
 
 ### Boolean fields (`bool`)
@@ -284,7 +285,10 @@ Name string `json:"name" schema:"minLength=2,maxLength=50,required"`
 | `required` | Slice must be non-empty |
 | `minItems=N` | Must have at least N elements |
 | `maxItems=N` | Must have at most N elements |
-| `uniqueItems` | All elements must be distinct (comparable types) |
+| `uniqueItems` | All elements must be distinct (non-scalar elements are compared by their JSON encoding) |
+| `items:RULE` | Applies any field rule to each element, on top of what its Go type implies, e.g. `items:minLength=5` |
+
+`[]byte` is emitted as a base64 string, as `encoding/json` encodes it; `minItems`/`maxItems` count bytes.
 
 ### Map fields (`map[string]T`)
 
@@ -293,6 +297,17 @@ Name string `json:"name" schema:"minLength=2,maxLength=50,required"`
 | `required` | Map must be non-empty |
 | `minProperties=N` | Must have at least N keys |
 | `maxProperties=N` | Must have at most N keys |
+
+### Interface fields (`any`)
+
+Any of the constraints above can be used; those matching the type of the value at run time are applied. `const` and `enum` values are read as JSON numbers or booleans when possible, and as strings otherwise.
+
+### Annotations (all fields)
+
+| Tag | Description |
+|---|---|
+| `title=TEXT` | Emitted as `title` |
+| `description=TEXT` | Emitted as `description` |
 
 ### Nested structs
 
@@ -337,8 +352,8 @@ type Product struct {
 | Feature | Tag / Mechanism |
 |---|---|
 | `type` | Inferred from Go type |
-| `title` | `_ any \`schema:"title=..."\`` |
-| `description` | `_ any \`schema:"description=..."\`` |
+| `title` | `_ any \`schema:"title=..."\``, or on a field |
+| `description` | `_ any \`schema:"description=..."\``, or on a field |
 | `required` | `schema:"required"` |
 | `default` | `schema:"default=VALUE"` |
 | `const` | `schema:"const=VALUE"` |
@@ -368,7 +383,7 @@ type Product struct {
 | `contains` | Array contains at least one match |
 | `patternProperties` | Regex-based key patterns |
 | POSITIONAL `items` (tuple-like) | Positional validation for heterogeneous arrays |
-| Circular types | Unsupported (infinite recursion) |
+| Circular types | Unsupported (returns an error) |
 | `anyOf` / `oneOf` / `allOf` / `not` referencing structs | Sub-schemas must be inline primitive constraints (e.g. `minLength=5`); you cannot reference another Go struct type |
 
 ---
@@ -377,11 +392,15 @@ type Product struct {
 
 - **`minLength`/`maxLength` count Unicode runes**, not bytes. `"🚀🚀"` has length 2.
 - **Optional string fields** (`required` absent) skip `pattern`, `format`, `enum`, and `const` checks when the value is `""`. Set `required` to enforce presence first.
+- **Optional numeric fields** likewise skip `enum` when the value is `0`; the other numeric constraints always apply.
+- **Invalid tags are errors**: unknown keys, invalid patterns and defaults that do not fit the field type are reported by `Validate`, `ParseJSON` and `ToJSONSchema` as a plain `error` (not `ValidationErrors`), since they are programming mistakes.
+- **Commas always separate constraints**, even inside `pattern` and `description` values, which are cut at the first comma.
+- **`ParseJSON` rejects trailing data** after the top-level JSON value.
 - **`json:"-"` fields** are completely skipped, even if they carry `schema` tags.
 - **Unexported fields** are always skipped.
 - **`json:",omitempty"`** — the JSON name is parsed correctly (`name,omitempty` → key `name`).
 - **Consistent Errors**: `ParseJSON` and `ValidateJSON` convert standard library JSON errors (like `UnmarshalTypeError` or `SyntaxError`) into `ValidationErrors` so you can handle them uniformly.
-- **`multipleOf` uses ratio-based float comparison** (`n/factor` near integer) to avoid `math.Mod` precision issues.
+- **`multipleOf` compares decimal representations exactly**, so `0.3` is a multiple of `0.1`; computed floats such as `0.1+0.2` are accepted within a small tolerance.
 
 ---
 

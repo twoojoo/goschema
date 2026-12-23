@@ -65,12 +65,15 @@ type T struct {
 | Category | Tags |
 |---|---|
 | String | `required`, `minLength`, `maxLength`, `pattern`, `format`, `enum`, `const`, `default` |
-| Numeric | `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `multipleOf`, `const`, `default` |
+| Numeric | `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `multipleOf`, `enum`, `const`, `default` |
 | Boolean | `const`, `default` |
 | Array | `required`, `minItems`, `maxItems`, `uniqueItems`, `items:*` |
 | Map | `required`, `minProperties`, `maxProperties` |
+| Any field | `title`, `description` (annotations); fields of type `any` accept all constraints, applied by run-time type |
 | Object | `title`, `description`, `additionalProperties`, `dependentRequired:A=B\|C` |
 | Composition | `anyOf`, `oneOf`, `allOf`, `not`, `nullable` — **inline primitive constraints only; struct references not supported** |
+
+Unknown tag keys, invalid patterns, defaults that do not fit the field type, and recursive types return a plain `error`.
 
 Built-in formats: `email`, `uri`, `date`, `time`, `date-time`, `uuid`, `ipv4`, `ipv6`
 
