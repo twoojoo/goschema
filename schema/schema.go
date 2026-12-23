@@ -19,8 +19,13 @@ type NumberConstraints struct {
 	ExclusiveMin *float64
 	ExclusiveMax *float64
 	MultipleOf   *float64
-	Const        *float64 // exact value the field must equal
+	Const        *float64  // exact value the field must equal
+	Enum         []float64 // allowed values
 	Required     bool
+
+	// zeroIsPresent is set when a zero value is known to be an actual value
+	// rather than an absent field.
+	zeroIsPresent bool
 }
 
 // ArrayConstraints holds JSON Schema constraints applicable to slice/array values.
@@ -71,6 +76,10 @@ type FieldSchema struct {
 
 	Required bool
 
+	// Title and Description are emitted as annotations on the field.
+	Title       string
+	Description string
+
 	// Advanced keywords
 	Nullable bool
 
@@ -82,6 +91,14 @@ type FieldSchema struct {
 	// Extensions holds x- prefixed OpenAPI/Swagger extension fields.
 	// They are emitted as-is in the JSON Schema output.
 	Extensions map[string]string
+
+	// anyConst (zero or one element) and anyEnum hold const/enum for values
+	// whose type is only known at run time.
+	anyConst []any
+	anyEnum  []any
+
+	// wire is how the value is encoded in JSON, when not implied by Type.
+	wire wireFormat
 }
 
 // ObjectSchema is the fully resolved schema for a struct type.

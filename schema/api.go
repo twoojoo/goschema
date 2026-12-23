@@ -2,11 +2,13 @@ package schema
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -143,7 +145,7 @@ func ParseJSON[T any](data []byte) (T, error) {
 	var v T
 
 	// Resolve schema for unmarshal options (e.g. DisallowUnknownFields)
-	t := reflect.TypeOf(v)
+	t := reflect.TypeOf((*T)(nil)).Elem()
 	for t.Kind() == reflect.Ptr {
 		t = t.Elem()
 	}
@@ -160,6 +162,9 @@ func ParseJSON[T any](data []byte) (T, error) {
 	}
 	if err := dec.Decode(&v); err != nil {
 		return v, wrapUnmarshalError(err)
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return v, ValidationErrors{{Message: "invalid JSON: unexpected data after top-level value"}}
 	}
 
 	// Apply defaults before validation.
@@ -262,7 +267,8 @@ func wrapUnmarshalError(err error) error {
 		}}
 	}
 
-	return err
+	// 5. Errors from custom UnmarshalJSON/UnmarshalText methods (e.g. time.Time).
+	return ValidationErrors{{Message: "invalid JSON value: " + err.Error()}}
 }
 
 // ---- JSON Schema emitter ----
@@ -271,7 +277,8 @@ func objectSchemaToJSON(obj *ObjectSchema) map[string]any {
 	required := []string{}
 	properties := map[string]any{}
 
-	for name, fs := range obj.Fields {
+	for _, name := range sortedKeys(obj.Fields) {
+		fs := obj.Fields[name]
 		if fs.Required {
 			required = append(required, name)
 		}
@@ -304,6 +311,10 @@ func objectSchemaToJSON(obj *ObjectSchema) map[string]any {
 }
 
 func fieldSchemaToJSON(fs FieldSchema) map[string]any {
+	if fs.wire == wireQuoted {
+		return quotedSchemaToJSON(fs)
+	}
+
 	var m map[string]any
 
 	switch fs.Type {
@@ -316,9 +327,9 @@ func fieldSchemaToJSON(fs FieldSchema) map[string]any {
 		m = numberSchemaToJSON(fs.Number)
 		m["type"] = "number"
 	case "boolean":
-		m = map[string]any{"type": "boolean"}
+		m = boolSchemaToJSON(fs.Bool)
 	case "array":
-		m = arraySchemaToJSON(fs.Array)
+		m = arrayFieldToJSON(fs)
 	case "object":
 		if fs.Map != nil {
 			m = mapSchemaToJSON(fs.Map)
@@ -328,7 +339,7 @@ func fieldSchemaToJSON(fs FieldSchema) map[string]any {
 			m = map[string]any{"type": "object"}
 		}
 	default:
-		m = map[string]any{}
+		m = anySchemaToJSON(fs)
 	}
 
 	// Advanced Keywords
@@ -347,10 +358,151 @@ func fieldSchemaToJSON(fs FieldSchema) map[string]any {
 	if len(fs.AllOf) > 0 {
 		m["allOf"] = compositionToJSON(fs.AllOf)
 	}
+	addAnnotations(m, fs)
+	if fs.Default != nil {
+		if v, ok := typedDefault(fs); ok {
+			m["default"] = v
+		}
+	}
+
+	return m
+}
+
+// addAnnotations adds the keywords that do not depend on the field's type.
+func addAnnotations(m map[string]any, fs FieldSchema) {
+	if fs.Title != "" {
+		m["title"] = fs.Title
+	}
+	if fs.Description != "" {
+		m["description"] = fs.Description
+	}
 	for k, v := range fs.Extensions {
 		m[k] = v
 	}
+}
 
+// typedDefault converts the raw default to the JSON type of the field. ok is
+// false for types on which defaults are not supported.
+func typedDefault(fs FieldSchema) (v any, ok bool) {
+	raw := *fs.Default
+	var err error
+	switch fs.Type {
+	case "string":
+		return raw, true
+	case "integer":
+		if v, err = strconv.ParseInt(raw, 10, 64); err != nil {
+			v, err = strconv.ParseUint(raw, 10, 64)
+		}
+	case "number":
+		v, err = strconv.ParseFloat(raw, 64)
+	case "boolean":
+		v, err = strconv.ParseBool(raw)
+	default:
+		return nil, false
+	}
+	return v, err == nil
+}
+
+// quotedSchemaToJSON emits a field using `json:",string"`, whose JSON value is
+// a string holding the encoded value. Constraints on the inner value cannot be
+// expressed, except for const and enum.
+func quotedSchemaToJSON(fs FieldSchema) map[string]any {
+	m := map[string]any{"type": "string"}
+	quote := func(v any) string {
+		b, _ := json.Marshal(v) // strings, bools and finite numbers only
+		return string(b)
+	}
+
+	var constant any
+	var enum []string
+	switch {
+	case fs.String != nil:
+		if fs.String.Const != nil {
+			constant = *fs.String.Const
+		}
+		for _, v := range fs.String.Enum {
+			enum = append(enum, quote(v))
+		}
+	case fs.Number != nil:
+		if fs.Number.Const != nil {
+			constant = *fs.Number.Const
+		}
+		for _, v := range fs.Number.Enum {
+			enum = append(enum, quote(v))
+		}
+	case fs.Bool != nil && fs.Bool.Const != nil:
+		constant = *fs.Bool.Const
+	}
+	if constant != nil {
+		m["const"] = quote(constant)
+	}
+	if len(enum) > 0 {
+		m["enum"] = enum
+	}
+	if fs.Default != nil {
+		if v, ok := typedDefault(fs); ok {
+			m["default"] = quote(v)
+		}
+	}
+	if fs.Nullable {
+		m["nullable"] = true
+	}
+	addAnnotations(m, fs)
+	return m
+}
+
+// arrayFieldToJSON emits a slice or array field, including byte slices, which
+// encoding/json does not encode as arrays.
+func arrayFieldToJSON(fs FieldSchema) map[string]any {
+	switch fs.wire {
+	case wireRaw:
+		return map[string]any{}
+	case wireText:
+		return map[string]any{"type": "string"}
+	case wireBase64:
+		m := map[string]any{"type": "string", "contentEncoding": "base64"}
+		if fs.Array != nil && fs.Array.MinItems != nil {
+			m["minLength"] = base64.StdEncoding.EncodedLen(*fs.Array.MinItems)
+		}
+		if fs.Array != nil && fs.Array.MaxItems != nil {
+			m["maxLength"] = base64.StdEncoding.EncodedLen(*fs.Array.MaxItems)
+		}
+		return m
+	}
+	return arraySchemaToJSON(fs.Array)
+}
+
+// anySchemaToJSON emits the constraints of a schema that does not state a type,
+// such as a composition sub-schema or an interface field.
+func anySchemaToJSON(fs FieldSchema) map[string]any {
+	m := map[string]any{}
+	for _, part := range []map[string]any{
+		stringSchemaToJSON(fs.String),
+		numberSchemaToJSON(fs.Number),
+		boolSchemaToJSON(fs.Bool),
+		arraySchemaToJSON(fs.Array),
+		mapSchemaToJSON(fs.Map),
+	} {
+		for k, v := range part {
+			if k != "type" {
+				m[k] = v
+			}
+		}
+	}
+	if len(fs.anyConst) > 0 {
+		m["const"] = fs.anyConst[0]
+	}
+	if len(fs.anyEnum) > 0 {
+		m["enum"] = fs.anyEnum
+	}
+	return m
+}
+
+func boolSchemaToJSON(c *BoolConstraints) map[string]any {
+	m := map[string]any{"type": "boolean"}
+	if c != nil && c.Const != nil {
+		m["const"] = *c.Const
+	}
 	return m
 }
 
@@ -411,6 +563,9 @@ func numberSchemaToJSON(c *NumberConstraints) map[string]any {
 	if c.Const != nil {
 		m["const"] = *c.Const
 	}
+	if len(c.Enum) > 0 {
+		m["enum"] = c.Enum
+	}
 	return m
 }
 
@@ -464,7 +619,12 @@ func (ve ValidationErrors) MarshalJSON() ([]byte, error) {
 	}
 	entries := make([]entry, len(ve))
 	for i, e := range ve {
-		entries[i] = entry{Field: e.Field, Message: e.Message, Value: e.Value}
+		value := e.Value
+		if _, err := json.Marshal(value); err != nil {
+			// Infinity, NaN, channels, …: one odd value must not hide the errors.
+			value = fmt.Sprint(value)
+		}
+		entries[i] = entry{Field: e.Field, Message: e.Message, Value: value}
 	}
 	return json.Marshal(entries)
 }

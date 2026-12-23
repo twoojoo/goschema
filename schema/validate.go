@@ -1,23 +1,69 @@
 package schema
 
 import (
+	"encoding"
+	"encoding/json"
 	"fmt"
 	"math"
+	"math/big"
+	"net/netip"
 	"reflect"
 	"regexp"
+	"sort"
 	"strconv"
+	"strings"
+	"sync"
+	"time"
 )
 
-// Pre-compiled format regexps — no external dependencies.
-var formatPatterns = map[string]*regexp.Regexp{
-	"email":     regexp.MustCompile(`^[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}$`),
-	"uri":       regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9+\-.]*://[^\s]*$`),
-	"date":      regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`),
-	"time":      regexp.MustCompile(`^\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})?$`),
-	"date-time": regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$`),
-	"uuid":      regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`),
-	"ipv4":      regexp.MustCompile(`^(\d{1,3}\.){3}\d{1,3}$`),
-	"ipv6":      regexp.MustCompile(`(?i)^[0-9a-f:]+$`),
+var (
+	emailRe    = regexp.MustCompile(`^[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}$`)
+	uriRe      = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9+\-.]*://[^\s]*$`)
+	timeRe     = regexp.MustCompile(`^([01]\d|2[0-3]):[0-5]\d:([0-5]\d|60)(\.\d+)?(Z|[+-]([01]\d|2[0-3]):[0-5]\d)?$`)
+	uuidRe     = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	timeZoneRe = regexp.MustCompile(`(Z|[+-]\d{2}:\d{2})$`)
+)
+
+// builtinFormats maps format names to validators — no external dependencies.
+var builtinFormats = map[string]func(string) bool{
+	"email": emailRe.MatchString,
+	"uri":   uriRe.MatchString,
+	"date":  isDate,
+	"time":  timeRe.MatchString,
+	"date-time": func(s string) bool {
+		date, clock, ok := strings.Cut(s, "T")
+		return ok && isDate(date) && timeRe.MatchString(clock) && timeZoneRe.MatchString(clock)
+	},
+	"uuid": uuidRe.MatchString,
+	"ipv4": func(s string) bool {
+		addr, err := netip.ParseAddr(s)
+		return err == nil && addr.Is4()
+	},
+	"ipv6": func(s string) bool {
+		addr, err := netip.ParseAddr(s)
+		return err == nil && addr.Is6() && addr.Zone() == ""
+	},
+}
+
+func isDate(s string) bool {
+	_, err := time.Parse("2006-01-02", s)
+	return err == nil
+}
+
+// patternCache stores compiled patterns. It only ever holds patterns found in
+// struct tags, so its size is bounded by the program's types.
+var patternCache sync.Map // string → *regexp.Regexp
+
+func compilePattern(pattern string) (*regexp.Regexp, error) {
+	if re, ok := patternCache.Load(pattern); ok {
+		return re.(*regexp.Regexp), nil
+	}
+	re, err := regexp.Compile(pattern)
+	if err != nil {
+		return nil, err
+	}
+	patternCache.Store(pattern, re)
+	return re, nil
 }
 
 // validateObject is the core recursive validation engine for structs.
@@ -40,7 +86,8 @@ func validateObject(v reflect.Value, schema *ObjectSchema, path string) Validati
 
 	// DependentRequired check
 	if schema.DependentRequired != nil {
-		for sourceField, dependents := range schema.DependentRequired {
+		for _, sourceField := range sortedKeys(schema.DependentRequired) {
+			dependents := schema.DependentRequired[sourceField]
 			if isPresent(v, schema, sourceField) {
 				for _, dep := range dependents {
 					if !isPresent(v, schema, dep) {
@@ -62,8 +109,8 @@ func validateObject(v reflect.Value, schema *ObjectSchema, path string) Validati
 			continue
 		}
 
-		jsonName := jsonFieldName(f)
-		if jsonName == "-" {
+		jsonName, skip := jsonFieldName(f)
+		if skip {
 			continue
 		}
 
@@ -85,12 +132,22 @@ func isPresent(v reflect.Value, schema *ObjectSchema, jsonName string) bool {
 	t := v.Type()
 	for i := range t.NumField() {
 		f := t.Field(i)
-		if jsonFieldName(f) == jsonName {
+		if name, skip := jsonFieldName(f); !skip && name == jsonName {
 			fv := v.Field(i)
 			return !fv.IsZero()
 		}
 	}
 	return false
+}
+
+// sortedKeys returns the keys of m in order, for deterministic output.
+func sortedKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 // fieldPath builds a dot-separated path.
@@ -105,8 +162,8 @@ func fieldPath(parent, child string) string {
 // when the parent pointer is nil.
 func checkNilPointerRequired(schema *ObjectSchema, path string) ValidationErrors {
 	var errs ValidationErrors
-	for name, fs := range schema.Fields {
-		if fs.Required {
+	for _, name := range sortedKeys(schema.Fields) {
+		if schema.Fields[name].Required {
 			errs = append(errs, ValidationError{
 				Field:   fieldPath(path, name),
 				Message: "field is required",
@@ -121,9 +178,8 @@ func checkNilPointerRequired(schema *ObjectSchema, path string) ValidationErrors
 func validateField(v reflect.Value, fs FieldSchema, path string) ValidationErrors {
 	var errs ValidationErrors
 
-	// Handle pointer fields.
-	isPtr := v.Kind() == reflect.Ptr
-	if isPtr {
+	// Unwrap pointers and interfaces, at any depth.
+	for v.Kind() == reflect.Ptr || v.Kind() == reflect.Interface {
 		if v.IsNil() {
 			if fs.Nullable {
 				return nil
@@ -216,21 +272,62 @@ func validateField(v reflect.Value, fs FieldSchema, path string) ValidationError
 			errs = append(errs, validateObject(v, fs.Nested, path)...)
 		}
 	case "any":
+		errs = append(errs, validateLiterals(v, fs, path)...)
 		// Dispatch based on value kind for sub-schemas/composition.
-		switch v.Kind() {
-		case reflect.String:
+		switch k := v.Kind(); {
+		case k == reflect.String:
 			errs = append(errs, validateString(v, fs.String, path)...)
-		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64, reflect.Float32, reflect.Float64:
+		case isNumericKind(k):
 			errs = append(errs, validateNumber(v, fs.Number, path)...)
-		case reflect.Bool:
+		case k == reflect.Bool:
 			errs = append(errs, validateBool(v, fs.Bool, path)...)
-		case reflect.Slice, reflect.Array:
+		case k == reflect.Slice || k == reflect.Array:
 			errs = append(errs, validateArray(v, fs.Array, path)...)
-		case reflect.Map:
+		case k == reflect.Map:
 			errs = append(errs, validateMap(v, fs.Map, path)...)
 		}
 	}
 
+	return errs
+}
+
+// validateLiterals checks const and enum on a value of dynamic type.
+func validateLiterals(v reflect.Value, fs FieldSchema, path string) ValidationErrors {
+	matches := func(literals []any) bool {
+		for _, lit := range literals {
+			switch lit := lit.(type) {
+			case string:
+				if v.Kind() == reflect.String && v.String() == lit {
+					return true
+				}
+			case bool:
+				if v.Kind() == reflect.Bool && v.Bool() == lit {
+					return true
+				}
+			case float64:
+				if isNumericKind(v.Kind()) && compareNumber(v, lit) == 0 {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	var errs ValidationErrors
+	if len(fs.anyConst) > 0 && !matches(fs.anyConst) {
+		errs = append(errs, ValidationError{
+			Field:   path,
+			Message: fmt.Sprintf("must equal %v", fs.anyConst[0]),
+			Value:   v.Interface(),
+		})
+	}
+	if len(fs.anyEnum) > 0 && !matches(fs.anyEnum) {
+		errs = append(errs, ValidationError{
+			Field:   path,
+			Message: fmt.Sprintf("must be one of %v", fs.anyEnum),
+			Value:   v.Interface(),
+		})
+	}
 	return errs
 }
 
@@ -270,7 +367,7 @@ func validateString(v reflect.Value, c *StringConstraints, path string) Validati
 		})
 	}
 	if c.Pattern != nil {
-		re, err := regexp.Compile(*c.Pattern)
+		re, err := compilePattern(*c.Pattern)
 		if err != nil {
 			errs = append(errs, ValidationError{
 				Field:   path,
@@ -286,8 +383,8 @@ func validateString(v reflect.Value, c *StringConstraints, path string) Validati
 		}
 	}
 	if c.Format != nil {
-		if re, ok := formatPatterns[*c.Format]; ok {
-			if !re.MatchString(s) {
+		if valid, ok := builtinFormats[*c.Format]; ok {
+			if !valid(s) {
 				errs = append(errs, ValidationError{
 					Field:   path,
 					Message: fmt.Sprintf("must be a valid %s", *c.Format),
@@ -337,68 +434,160 @@ func validateNumber(v reflect.Value, c *NumberConstraints, path string) Validati
 		return errs
 	}
 
-	var n float64
-	switch v.Kind() {
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		n = float64(v.Int())
-	case reflect.Float32, reflect.Float64:
-		n = v.Float()
-	default:
+	n, ok := toFloat(v)
+	if !ok {
 		return errs
 	}
 
-	if c.Minimum != nil && n < *c.Minimum {
+	if math.IsNaN(n) {
+		// Every comparison with NaN is false: it would satisfy any bound.
+		if c.Minimum != nil || c.Maximum != nil || c.ExclusiveMin != nil || c.ExclusiveMax != nil ||
+			c.MultipleOf != nil || c.Const != nil || len(c.Enum) > 0 {
+			errs = append(errs, ValidationError{Field: path, Message: "must be a number (got NaN)", Value: n})
+		}
+		return errs
+	}
+
+	if c.Minimum != nil && compareNumber(v, *c.Minimum) < 0 {
 		errs = append(errs, ValidationError{
 			Field:   path,
 			Message: fmt.Sprintf("must be >= %g (got %g)", *c.Minimum, n),
 			Value:   n,
 		})
 	}
-	if c.Maximum != nil && n > *c.Maximum {
+	if c.Maximum != nil && compareNumber(v, *c.Maximum) > 0 {
 		errs = append(errs, ValidationError{
 			Field:   path,
 			Message: fmt.Sprintf("must be <= %g (got %g)", *c.Maximum, n),
 			Value:   n,
 		})
 	}
-	if c.ExclusiveMin != nil && n <= *c.ExclusiveMin {
+	if c.ExclusiveMin != nil && compareNumber(v, *c.ExclusiveMin) <= 0 {
 		errs = append(errs, ValidationError{
 			Field:   path,
 			Message: fmt.Sprintf("must be > %g (got %g)", *c.ExclusiveMin, n),
 			Value:   n,
 		})
 	}
-	if c.ExclusiveMax != nil && n >= *c.ExclusiveMax {
+	if c.ExclusiveMax != nil && compareNumber(v, *c.ExclusiveMax) >= 0 {
 		errs = append(errs, ValidationError{
 			Field:   path,
 			Message: fmt.Sprintf("must be < %g (got %g)", *c.ExclusiveMax, n),
 			Value:   n,
 		})
 	}
-	if c.MultipleOf != nil && *c.MultipleOf != 0 {
-		quotient := n / *c.MultipleOf
-		if math.Abs(quotient-math.Round(quotient)) > 1e-9 {
-			errs = append(errs, ValidationError{
-				Field:   path,
-				Message: fmt.Sprintf("must be a multiple of %g (got %g)", *c.MultipleOf, n),
-				Value:   n,
-			})
-		}
+	if c.MultipleOf != nil && *c.MultipleOf != 0 && !isMultipleOf(v, *c.MultipleOf) {
+		errs = append(errs, ValidationError{
+			Field:   path,
+			Message: fmt.Sprintf("must be a multiple of %g (got %g)", *c.MultipleOf, n),
+			Value:   n,
+		})
 	}
-	if c.Const != nil && n != *c.Const {
+	if c.Const != nil && compareNumber(v, *c.Const) != 0 {
 		errs = append(errs, ValidationError{
 			Field:   path,
 			Message: fmt.Sprintf("must equal %g", *c.Const),
 			Value:   n,
 		})
 	}
+	// As for strings, an optional zero value is treated as absent.
+	if len(c.Enum) > 0 && (n != 0 || c.Required || c.zeroIsPresent) {
+		found := false
+		for _, allowed := range c.Enum {
+			if compareNumber(v, allowed) == 0 {
+				found = true
+				break
+			}
+		}
+		if !found {
+			errs = append(errs, ValidationError{
+				Field:   path,
+				Message: fmt.Sprintf("must be one of %v", c.Enum),
+				Value:   n,
+			})
+		}
+	}
 
 	return errs
 }
 
+func toFloat(v reflect.Value) (f float64, ok bool) {
+	switch k := v.Kind(); {
+	case isIntKind(k):
+		return float64(v.Int()), true
+	case isUintKind(k):
+		return float64(v.Uint()), true
+	case isFloatKind(k):
+		return v.Float(), true
+	}
+	return 0, false
+}
+
+// maxExactInt is the largest magnitude below which every integer is exactly
+// representable as a float64.
+const maxExactInt = 1 << 53
+
+// compareNumber compares a numeric value with bound, returning -1, 0 or 1.
+// Large integers are compared exactly rather than being rounded to float64.
+// Neither operand may be NaN.
+func compareNumber(v reflect.Value, bound float64) int {
+	n, _ := toFloat(v)
+	if !isFloatKind(v.Kind()) && math.Abs(n) >= maxExactInt {
+		exact := new(big.Float)
+		if isIntKind(v.Kind()) {
+			exact.SetInt64(v.Int())
+		} else {
+			exact.SetUint64(v.Uint())
+		}
+		return exact.Cmp(big.NewFloat(bound))
+	}
+	switch {
+	case n < bound:
+		return -1
+	case n > bound:
+		return 1
+	}
+	return 0
+}
+
+// isMultipleOf reports whether v is a multiple of factor (which is not 0).
+func isMultipleOf(v reflect.Value, factor float64) bool {
+	n, _ := toFloat(v)
+	if n == 0 {
+		return true
+	}
+	if math.IsInf(n, 0) {
+		return false
+	}
+
+	// Compare the decimal representations exactly: 0.3 is a multiple of 0.1
+	// even though their float64 ratio is not an integer.
+	value := new(big.Rat)
+	switch k := v.Kind(); {
+	case isIntKind(k):
+		value.SetInt64(v.Int())
+	case isUintKind(k):
+		value.SetUint64(v.Uint())
+	default:
+		value.SetString(strconv.FormatFloat(n, 'g', -1, v.Type().Bits()))
+	}
+	divisor, _ := new(big.Rat).SetString(strconv.FormatFloat(factor, 'g', -1, 64))
+	if value.Quo(value, divisor).IsInt() {
+		return true
+	}
+	if !isFloatKind(v.Kind()) {
+		return false
+	}
+
+	// Tolerate rounding errors in computed floats, such as 0.1+0.2.
+	quotient := n / factor
+	nearest := math.Round(quotient)
+	return nearest != 0 && math.Abs(quotient) < maxExactInt/8 && math.Abs(quotient-nearest) <= 1e-9
+}
+
 func validateBool(v reflect.Value, c *BoolConstraints, path string) ValidationErrors {
 	var errs ValidationErrors
-	if c == nil {
+	if c == nil || v.Kind() != reflect.Bool {
 		return errs
 	}
 	if c.Const != nil && v.Bool() != *c.Const {
@@ -446,18 +635,13 @@ func validateArray(v reflect.Value, c *ArrayConstraints, path string) Validation
 		})
 	}
 	if c.UniqueItems {
-		seen := make(map[any]struct{}, n)
-		for i := range n {
+		if i := firstDuplicate(v); i >= 0 {
 			item := v.Index(i).Interface()
-			if _, dup := seen[item]; dup {
-				errs = append(errs, ValidationError{
-					Field:   path,
-					Message: fmt.Sprintf("items must be unique (duplicate: %v)", item),
-					Value:   item,
-				})
-				break
-			}
-			seen[item] = struct{}{}
+			errs = append(errs, ValidationError{
+				Field:   path,
+				Message: fmt.Sprintf("items must be unique (duplicate: %v)", item),
+				Value:   item,
+			})
 		}
 	}
 
@@ -470,6 +654,56 @@ func validateArray(v reflect.Value, c *ArrayConstraints, path string) Validation
 	}
 
 	return errs
+}
+
+// firstDuplicate returns the index of the first element of v equal to an
+// earlier one, or -1. Scalars are compared directly; anything else is compared
+// by its JSON encoding, which also covers unhashable types and pointers.
+func firstDuplicate(v reflect.Value) int {
+	k := v.Type().Elem().Kind()
+	scalar := k == reflect.String || k == reflect.Bool || isNumericKind(k)
+
+	type jsonKey string
+	seen := make(map[any]struct{}, v.Len())
+	var unencodable []any
+	for i := range v.Len() {
+		item := v.Index(i).Interface()
+		key := item
+		if !scalar {
+			b, err := json.Marshal(item)
+			if err != nil {
+				for _, other := range unencodable {
+					if reflect.DeepEqual(item, other) {
+						return i
+					}
+				}
+				unencodable = append(unencodable, item)
+				continue
+			}
+			key = jsonKey(b)
+		}
+		if _, dup := seen[key]; dup {
+			return i
+		}
+		seen[key] = struct{}{}
+	}
+	return -1
+}
+
+// mapKeyName returns the JSON object key for a map key, like encoding/json.
+func mapKeyName(key reflect.Value) string {
+	if key.Kind() == reflect.String {
+		return key.String()
+	}
+	if tm, ok := key.Interface().(encoding.TextMarshaler); ok {
+		if key.Kind() == reflect.Ptr && key.IsNil() {
+			return ""
+		}
+		if b, err := tm.MarshalText(); err == nil {
+			return string(b)
+		}
+	}
+	return fmt.Sprint(key.Interface())
 }
 
 func validateMap(v reflect.Value, c *MapConstraints, path string) ValidationErrors {
@@ -509,10 +743,17 @@ func validateMap(v reflect.Value, c *MapConstraints, path string) ValidationErro
 
 	// Recursive validation for map values.
 	if c.Values != nil {
-		for _, key := range v.MapKeys() {
-			val := v.MapIndex(key)
-			subPath := fieldPath(path, key.String())
-			errs = append(errs, validateField(val, *c.Values, subPath)...)
+		type entry struct {
+			name  string
+			value reflect.Value
+		}
+		entries := make([]entry, 0, n)
+		for iter := v.MapRange(); iter.Next(); {
+			entries = append(entries, entry{mapKeyName(iter.Key()), iter.Value()})
+		}
+		sort.Slice(entries, func(i, j int) bool { return entries[i].name < entries[j].name })
+		for _, e := range entries {
+			errs = append(errs, validateField(e.value, *c.Values, fieldPath(path, e.name))...)
 		}
 	}
 
@@ -531,18 +772,23 @@ func applyFieldDefaults(v reflect.Value, fs FieldSchema) {
 	// Apply immediate default if value is zero.
 	if fs.Default != nil && v.CanSet() && v.IsZero() {
 		raw := *fs.Default
-		switch v.Kind() {
-		case reflect.String:
+		// Defaults were checked by checkDefault when the schema was built.
+		switch k := v.Kind(); {
+		case k == reflect.String:
 			v.SetString(raw)
-		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		case isIntKind(k):
 			if n, err := strconv.ParseInt(raw, 10, 64); err == nil {
 				v.SetInt(n)
 			}
-		case reflect.Float32, reflect.Float64:
+		case isUintKind(k):
+			if n, err := strconv.ParseUint(raw, 10, 64); err == nil {
+				v.SetUint(n)
+			}
+		case isFloatKind(k):
 			if f, err := strconv.ParseFloat(raw, 64); err == nil {
 				v.SetFloat(f)
 			}
-		case reflect.Bool:
+		case k == reflect.Bool:
 			v.SetBool(raw == "true")
 		}
 	}
@@ -586,8 +832,8 @@ func applyObjectDefaults(v reflect.Value, obj *ObjectSchema) {
 		if !f.IsExported() {
 			continue
 		}
-		jsonName := jsonFieldName(f)
-		if jsonName == "-" {
+		jsonName, skip := jsonFieldName(f)
+		if skip {
 			continue
 		}
 		fs, ok := obj.Fields[jsonName]
